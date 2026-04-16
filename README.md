@@ -375,9 +375,10 @@ The test program verifies:
 - Integrity checking (detects corrupted objects)
 
 **📸 Screenshot 1A:** Output of `./test_objects` showing all tests passing.
+![Screenshot 1A](images/1a.png)
 
 **📸 Screenshot 1B:** `find .pes/objects -type f` showing the sharded directory structure.
-
+![Screenshot 1B](images/1b.png)
 ---
 
 ## Phase 2: Tree Objects
@@ -407,8 +408,11 @@ The test program verifies:
 - Deterministic serialization (same entries in any order → identical output)
 
 **📸 Screenshot 2A:** Output of `./test_tree` showing all tests passing.
+![Screenshot](~/Downloads/2a.png)
+
 
 **📸 Screenshot 2B:** Pick a tree object from `find .pes/objects -type f` and run `xxd .pes/objects/XX/YYY... | head -20` to show the raw binary format.
+![Screenshot](~/Downloads/2b.png)
 
 ---
 
@@ -465,8 +469,11 @@ cat .pes/index    # Human-readable text format
 ```
 
 **📸 Screenshot 3A:** Run `./pes init`, `./pes add file1.txt file2.txt`, `./pes status` — show the output.
+![Screenshot 3A](images/3a.png)
 
 **📸 Screenshot 3B:** `cat .pes/index` showing the text-format index with your entries.
+![Screenshot 3B](images/3b.png)
+
 
 ---
 
@@ -516,11 +523,14 @@ make test-integration
 ```
 
 **📸 Screenshot 4A:** Output of `./pes log` showing three commits with hashes, authors, timestamps, and messages.
+![Screenshot 4A](images/4a.png)
+
 
 **📸 Screenshot 4B:** `find .pes -type f | sort` showing object store growth after three commits.
+![Screenshot 4B](images/4b.png)
 
 **📸 Screenshot 4C:** `cat .pes/refs/heads/main` and `cat .pes/HEAD` showing the reference chain.
-
+![Screenshot 4C](images/4c.png)
 ---
 
 ## Phase 5 & 6: Analysis-Only Questions
@@ -530,16 +540,32 @@ The following questions cover filesystem concepts beyond the implementation scop
 ### Branching and Checkout
 
 **Q5.1:** A branch in Git is just a file in `.git/refs/heads/` containing a commit hash. Creating a branch is creating a file. Given this, how would you implement `pes checkout <branch>` — what files need to change in `.pes/`, and what must happen to the working directory? What makes this operation complex?
+To implement pes checkout <branch>, the following must happen:
+First, read the target branch file at .pes/refs/heads/<branch> to get the commit hash. Then read that commit object to get its tree hash. Update .pes/HEAD to contain ref: refs/heads/<branch>. Finally, recursively walk the target tree object and for each blob entry, read the blob from the object store and write its contents to the working directory at the correct path.
+What makes this complex is that files present in the current branch but absent in the target branch must be deleted from the working directory. Files that exist in both branches but differ must be overwritten. Subdirectories may need to be created or removed. The operation must be atomic enough that a failure midway does not leave the working directory in a half-switched state.
+
+
 
 **Q5.2:** When switching branches, the working directory must be updated to match the target branch's tree. If the user has uncommitted changes to a tracked file, and that file differs between branches, checkout must refuse. Describe how you would detect this "dirty working directory" conflict using only the index and the object store.
+To detect a conflict before switching branches, compare three versions of each tracked file: the index entry, the working directory file, and the target branch's tree. First, load the current index. For each file in the index, check if the working directory version differs by comparing mtime and size from lstat() against the index metadata — if they differ, the file is locally modified. Then walk the target branch's tree and check if any locally modified file has a different blob hash in the target tree compared to the current index. If a file is modified locally AND differs between branches, refuse the checkout and report a conflict. Only the index and object store are needed — no re-hashing required for the fast path.
+
 
 **Q5.3:** "Detached HEAD" means HEAD contains a commit hash directly instead of a branch reference. What happens if you make commits in this state? How could a user recover those commits?
+
+In detached HEAD state, .pes/HEAD contains a raw commit hash instead of ref: refs/heads/<branch>. When you make new commits, head_update writes the new commit hash directly into HEAD. This creates a chain of commits that no branch points to. If you switch branches, HEAD is overwritten and those commits become unreachable — invisible to pes log and eventually deleted by garbage collection.
+To recover, you need the hash of the last commit made in detached HEAD state. If you noted it from the Committed: output, you can create a new branch pointing to it: create the file .pes/refs/heads/recovery containing that hash, then update HEAD to ref: refs/heads/recovery. The commit chain is now reachable again.
+
 
 ### Garbage Collection and Space Reclamation
 
 **Q6.1:** Over time, the object store accumulates unreachable objects — blobs, trees, or commits that no branch points to (directly or transitively). Describe an algorithm to find and delete these objects. What data structure would you use to track "reachable" hashes efficiently? For a repository with 100,000 commits and 50 branches, estimate how many objects you'd need to visit.
+The algorithm is a mark-and-sweep. Start by reading every file under .pes/refs/ to collect all branch tip commit hashes — these are the roots. Use a hash set (e.g. a hash table or sorted array of ObjectIDs) to track reachable hashes. For each root, read the commit object, mark it reachable, then follow its parent pointer and repeat until there is no parent. For each commit, also mark its tree hash reachable, then recursively walk that tree: for each entry, mark the blob or subtree hash reachable and recurse into subtrees.
+After marking, enumerate every object file under .pes/objects/ using find. Any object whose hash is not in the reachable set is unreachable and can be deleted.
+For a repository with 100,000 commits and 50 branches: assuming an average of 10 tree objects and 20 blobs per commit, you would visit roughly 100,000 commits + 1,000,000 trees + 2,000,000 blobs = ~3,100,000 objects in the worst case with no sharing. With typical deduplication the number visited is lower, but the full object store enumeration always touches every stored object.
 
 **Q6.2:** Why is it dangerous to run garbage collection concurrently with a commit operation? Describe a race condition where GC could delete an object that a concurrent commit is about to reference. How does Git's real GC avoid this?
+Consider this sequence: a pes add call writes a new blob object to the store but has not yet called pes commit, so no branch points to that blob yet. Concurrently, GC starts its mark phase, does not see the blob referenced from any branch or commit, marks it unreachable, and deletes it. Now the pes commit call runs, builds a tree referencing that blob hash, and writes the commit — but the blob file is gone. The repository is now corrupt.
+Git avoids this by using a grace period: objects newer than a threshold (default 2 weeks) are never deleted by GC regardless of reachability. This means a recently written blob is safe even if no commit references it yet. Git also writes a "lockfile" during GC and checks for in-progress operations. Additionally, Git's index always holds references to staged blobs, and GC treats index entries as roots during the mark phase, so staged but uncommitted blobs are always considered reachable.
 
 ---
 
